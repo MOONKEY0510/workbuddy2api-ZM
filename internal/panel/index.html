@@ -65,6 +65,7 @@
         <button class="icon" id="navToggle" aria-controls="sideNav" aria-label="切换导航" title="切换导航"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-menu"/></svg></button>
         <span class="bar-sep"></span><h1 id="ttl">账号池</h1>
         <span class="grow"></span>
+        <button class="cmd-trigger" id="btnCmd" title="命令面板 (Ctrl/⌘+K 或 /)" aria-label="打开命令面板"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-search"/></svg><span class="cmd-trigger-text">快速跳转或搜索</span><kbd>⌘K</kbd></button>
         <span class="meta"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-clock"/></svg><span id="subMeta">-</span></span>
         <button class="icon" id="btnRefresh" title="刷新全部账号余额" aria-label="刷新全部账号余额"><svg class="glyph" aria-hidden="true" viewBox="0 0 24 24"><use href="#i-refresh"/></svg></button>
         <button class="icon" id="btnTheme" title="切换明暗" aria-label="切换主题"><svg id="icoTheme" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35"></svg></button>
@@ -219,10 +220,19 @@
         <header>
           <h3>模型能力</h3>
           <span class="grow"></span>
+          <span class="chips" id="mdChips">
+            <button class="xs chip on" data-cap="all">全部</button>
+            <button class="xs chip" data-cap="reasoning">思考</button>
+            <button class="xs chip" data-cap="images">视觉</button>
+            <button class="xs chip" data-cap="tools">工具</button>
+            <button class="xs chip" data-cap="hidden">已屏蔽</button>
+          </span>
+          <input type="search" id="mdSearch" class="inline-search" placeholder="筛选模型…" aria-label="筛选模型" autocomplete="off">
           <span class="note" id="mdNote">实时查询上游</span>
           <button class="xs" id="btnModels">重新获取</button>
         </header>
         <div class="note-bar">点击模型名称可复制调用 ID。此处保留隐藏的模型供管理，客户端列表仅显示允许调用的模型和别名。</div>
+        <div class="vendor-bar" id="mdVendors" hidden></div>
         <div class="tbl-wrap">
         <table class="acc md">
           <thead><tr><th class="mark" aria-hidden="true"></th><th>模型</th><th>积分倍率</th><th>默认档</th><th>支持的思考档位</th><th>上下文长度</th><th>最大输出</th></tr></thead>
@@ -262,6 +272,7 @@
           <span class="grow"></span>
           <span class="note" id="callsHint"></span>
         </div>
+        <div class="mini-metrics" id="callsSummary" hidden></div>
         <div class="tbl-wrap">
           <table class="acc cl">
             <thead><tr>
@@ -297,6 +308,7 @@
           <span class="note" id="pkNote">—</span>
           <button class="xs" id="btnPk">刷新</button>
         </header>
+        <div class="mini-metrics" id="pkTotals" hidden></div>
         <div class="pad"><div class="pk-grid" id="pkSummary"></div></div>
       </div>
       <div class="box">
@@ -420,7 +432,7 @@
         <div class="tbl-wrap">
           <table class="acc">
             <thead><tr>
-              <th class="mark" aria-hidden="true"></th><th>realm</th>
+              <th class="mark" aria-hidden="true"></th><th>域</th>
               <th class="num">请求</th><th class="num">失败</th>
               <th class="num">输入</th><th class="num">缓存命中</th><th class="num">输出</th><th class="num">合计</th><th class="num">积分</th>
             </tr></thead>
@@ -531,18 +543,19 @@
             </div>
             <div class="hr"></div>
             <div class="grid2">
-              <div class="switch"><span class="lb">后台刷新余额</span>
-                <input type="checkbox" name="balance_refresh_enabled"></div>
-              <label class="fld"><span class="lb">刷新间隔（分钟）</span>
-                <input name="balance_refresh_minutes" type="number" min="1" placeholder="5"></label>
-            </div>
-            <div class="hr"></div>
-            <div class="grid2">
-              <div class="switch"><span class="lb">成长任务自动执行</span>
-                <input type="checkbox" name="growth_enabled" checked></div>
-              <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
-                <input name="growth_hours" placeholder="1">
-                <span class="hint">每日到点自动「扫描 + 执行全部待办」（Sequential 任务链零点解锁后自动推进，建议零点后）</span></label>
+              <div>
+                <div class="switch"><span class="lb">后台刷新余额</span>
+                  <input type="checkbox" name="balance_refresh_enabled"></div>
+                <label class="fld"><span class="lb">刷新间隔（分钟）</span>
+                  <input name="balance_refresh_minutes" type="number" min="1" placeholder="5"></label>
+              </div>
+              <div>
+                <div class="switch"><span class="lb">成长任务自动执行</span>
+                  <input type="checkbox" name="growth_enabled" checked></div>
+                <label class="fld"><span class="lb">执行时点（小时，逗号分隔）</span>
+                  <input name="growth_hours" placeholder="1">
+                  <span class="hint">每日到点自动扫描并执行待办（Sequential 链零点解锁，建议零点后）</span></label>
+              </div>
             </div>
           </div>
         </div>
@@ -571,25 +584,23 @@
             <div class="grid3">
               <label class="fld"><span class="lb">熔断基础时长</span>
                 <input name="breaker_cooldown" placeholder="30m"></label>
-            </div>
-            <div class="grid3">
               <label class="fld"><span class="lb">熔断退避上限</span>
                 <input name="breaker_cooldown_max" placeholder="6h"></label>
               <label class="fld"><span class="lb">连败降权阈值</span>
                 <input name="degrade_threshold" type="number" min="1" placeholder="5">
                 <span class="hint">未知错误连败 N 次临时出池</span></label>
-              <label class="fld"><span class="lb">连败降权时长</span>
-                <input name="degrade_cooldown" placeholder="10m"></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">连败降权时长</span>
+                <input name="degrade_cooldown" placeholder="10m"></label>
               <label class="fld"><span class="lb">连败降权上限</span>
                 <input name="degrade_cooldown_max" placeholder="2h"></label>
               <label class="fld"><span class="lb">闲置补偿 / 小时</span>
                 <input name="idle_weight_per_hour" type="number" step="0.1" placeholder="0.5"></label>
-              <label class="fld"><span class="lb">闲置补偿上限</span>
-                <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">闲置补偿上限</span>
+                <input name="idle_weight_max" type="number" step="0.1" placeholder="5"></label>
               <label class="fld"><span class="lb">成本探索窗口</span>
                 <input name="cost_explore_interval" placeholder="30m">
                 <span class="hint">垄断破除：免费层垄断时定期搭车探索未知号；0 关停</span></label>
@@ -615,12 +626,10 @@
                 <span class="hint">需重启</span></label>
             </div>
             <div class="hr"></div>
-            <div class="grid2">
-              <label class="fld"><span class="lb">出站 User-Agent</span>
-                <input name="user_agent" placeholder="留空 = 官方桌面端默认 UA（CN 5.13.1 / Global 5.12.4）">
-                <span class="hint">影响官网积分记录「使用端」显示；需重启</span></label>
-            </div>
-            <div class="grid3" style="margin-top:12px">
+            <label class="fld"><span class="lb">出站 User-Agent</span>
+              <input name="user_agent" placeholder="留空 = 官方桌面端默认 UA（CN 5.13.1 / Global 5.12.4）">
+              <span class="hint">影响官网积分记录「使用端」显示；需重启</span></label>
+            <div class="grid2" style="margin-top:12px">
               <label class="fld"><span class="lb">缓存保留档位</span>
                 <select name="cache_retention">
                   <option value="long">long — 官方默认</option>
@@ -630,7 +639,7 @@
                 <span class="hint">客户端显式值始终优先</span></label>
               <label class="fld"><span class="lb">TLS 指纹</span>
                 <select name="tls_fingerprint">
-                  <option value="true">开启 — Electron / Node WorkBuddy ClientHello</option>
+                  <option value="true">开启 — WorkBuddy Electron / Node 指纹</option>
                   <option value="false">关闭 — 标准 Go TLS</option>
                 </select>
                 <span class="hint">保存后热生效</span></label>
@@ -672,6 +681,7 @@
         <header>
           <h3>运行日志</h3>
           <span class="grow"></span>
+          <input type="search" id="logSearch" class="inline-search" placeholder="过滤日志…" aria-label="过滤日志" autocomplete="off">
           <span class="chips" id="logChips">
             <button class="xs chip on" data-ch="all">全部</button>
             <button class="xs chip" data-ch="task">任务</button>
@@ -732,9 +742,9 @@
 
 <!-- 添加账号 -->
 <div class="veil" id="addVeil">
-  <div class="dlg">
-    <header>
-      <h3>添加账号</h3>
+  <div class="dlg" role="dialog" aria-modal="true" aria-labelledby="addDlgTitle">
+    <header class="dlg-head-row">
+      <h3 id="addDlgTitle">添加账号</h3>
       <div class="tabs" id="addTabs">
         <button class="tab on" data-tab="login">浏览器登录</button>
         <button class="tab" data-tab="import">导入 JSON</button>
@@ -744,13 +754,13 @@
       <!-- 浏览器登录 -->
       <div id="addTabLogin" class="tab-panel">
         <div id="addPick">
+          <div class="realm-label">选择登录站点</div>
           <div class="realm-row">
-            <span class="hint" style="font-size:12px">站点：</span>
-            <label class="realm-opt"><input type="radio" name="addRealm" value="cn" checked> 国内版（CN）</label>
-            <label class="realm-opt"><input type="radio" name="addRealm" value="intl"> 国际站（codebuddy.ai）</label>
-            <label class="realm-opt"><input type="radio" name="addRealm" value="workbuddy"> 国际版（workbuddy.ai）</label>
+            <label class="realm-opt"><input type="radio" name="addRealm" value="cn" checked><span class="realm-opt-body"><b>国内版（CN）</b><small>workbuddy.cn</small></span></label>
+            <label class="realm-opt"><input type="radio" name="addRealm" value="intl"><span class="realm-opt-body"><b>官方国际站</b><small>codebuddy.ai</small></span></label>
+            <label class="realm-opt"><input type="radio" name="addRealm" value="workbuddy"><span class="realm-opt-body"><b>桌面端国际版</b><small>workbuddy.ai</small></span></label>
           </div>
-          <div class="hint" style="font-size:12px;margin-top:2px">国际版登录后，网关自动完成注册地区、激活与试用额度领取，全程无需手动操作。</div>
+          <div class="hint" style="font-size:12px;margin-top:4px">国际版登录后，网关自动完成注册地区、激活、试用额度领取与首次签到，全程无需手动操作。</div>
         </div>
         <div id="addLoad" class="state" hidden><span class="dots">正在获取授权链接</span></div>
         <div id="addReady" hidden>
