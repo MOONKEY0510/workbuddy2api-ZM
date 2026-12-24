@@ -103,7 +103,10 @@ func routeErrorResponse() (int, string, string) {
 // preserving the existing account rotation inside each target. A target only
 // advances to the next one before an upstream response has been committed to
 // the client; once streaming starts, the response cannot be replayed safely.
-func (h *Handler) dispatchRoutedCandidates(w http.ResponseWriter, r *http.Request, body []byte, stream bool, candidates []string) {
+// Rate-limited candidates (429, e.g. a realm whose accounts are all model-cooled)
+// also advance to the next target; if every target fails, the last response
+// (429 when all are rate-limited) is returned to the client.
+func (h *Handler) dispatchRoutedCandidates(w http.ResponseWriter, r *http.Request, body []byte, candidates []string) {
 	r = r.WithContext(withRoutedTargets(r.Context(), candidates))
 	var lastStatus int
 	var lastBody []byte
@@ -122,12 +125,15 @@ func (h *Handler) dispatchRoutedCandidates(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		lastStatus, lastBody, lastHeader = cw.status, cw.body.Bytes(), cw.header
-		if i == len(candidates)-1 || stream {
+		if i == len(candidates)-1 {
 			break
 		}
-		// Only retry another model for errors that are tied to model availability.
-		// A malformed request or a local credential/body error is returned as-is.
-		if lastStatus != http.StatusServiceUnavailable && lastStatus != http.StatusNotFound {
+		// Only retry another model for errors that are tied to model/account
+		// availability. A malformed request or a local credential/body error is
+		// returned as-is. Streaming requests are safe here too: an error before
+		// the first SSE byte leaves cw.committed false.
+		if lastStatus != http.StatusServiceUnavailable && lastStatus != http.StatusNotFound &&
+			lastStatus != http.StatusTooManyRequests {
 			break
 		}
 	}

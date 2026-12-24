@@ -36,11 +36,19 @@ func (c *Client) billingJSON(a *auth.Auth, method, path string, body any) (json.
 }
 
 func (c *Client) billingDo(a *auth.Auth, method, path string, body any, headers func(*http.Request, *auth.Auth), extra []func(*http.Request)) (json.RawMessage, error) {
+	env, _, err := c.billingDoRaw(a, method, path, body, headers, extra)
+	if err != nil {
+		return nil, err
+	}
+	return env.Data, nil
+}
+
+func (c *Client) billingDoRaw(a *auth.Auth, method, path string, body any, headers func(*http.Request, *auth.Auth), extra []func(*http.Request)) (apiEnvelope, []byte, error) {
 	var payload []byte
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
-			return nil, err
+			return apiEnvelope{}, nil, err
 		}
 		payload = raw
 	}
@@ -51,33 +59,33 @@ func (c *Client) billingDo(a *auth.Auth, method, path string, body any, headers 
 		cp.Timeout = 8 * time.Second
 		hc = &cp
 	}
-	doOnce := func() (json.RawMessage, string, error) {
+	doOnce := func() (apiEnvelope, []byte, string, error) {
 		var bodyReader io.Reader
 		if payload != nil {
 			bodyReader = bytes.NewReader(payload)
 		}
 		req, err := http.NewRequestWithContext(context.Background(), method, c.billingBase(a)+path, bodyReader)
 		if err != nil {
-			return nil, "", err
+			return apiEnvelope{}, nil, "", err
 		}
 		headers(req, a)
 		for _, add := range extra {
 			add(req)
 		}
-		return c.doBillingHTTP(hc, req)
+		return c.doBillingHTTPRaw(hc, req, a)
 	}
-	data, usedToken, err := doOnce()
+	env, raw, usedToken, err := doOnce()
 	if err != nil && IsRefreshableError(err) {
 		ok, rerr := c.RefreshAfter401(a, usedToken)
 		if ok && rerr == nil {
-			data, _, err = doOnce()
+			env, raw, _, err = doOnce()
 		} else if rerr != nil && (isSessionDead(rerr) || strings.Contains(rerr.Error(), "12153")) {
-			return nil, rerr
+			return apiEnvelope{}, nil, rerr
 		} else if rerr != nil {
 			log.Printf("WARN: [upstream] billing %s refresh after 401: %v", path, rerr)
 		}
 	}
-	return data, err
+	return env, raw, err
 }
 
 // doWith401Retry adds the same one-time refresh-and-replay behavior to
@@ -104,31 +112,31 @@ func (c *Client) doWith401Retry(a *auth.Auth, build func() (*http.Request, error
 	return data, err
 }
 
-func (c *Client) doBillingHTTP(hc *http.Client, req *http.Request) (json.RawMessage, string, error) {
-	resp, err := doDecoded(hc, req)
+func (c *Client) doBillingHTTPRaw(hc *http.Client, req *http.Request, a *auth.Auth) (apiEnvelope, []byte, string, error) {
+	resp, err := c.do(hc, req, a)
 	if err != nil {
-		return nil, bearerToken(req), err
+		return apiEnvelope{}, nil, bearerToken(req), err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, bearerToken(req), err
+		return apiEnvelope{}, nil, bearerToken(req), err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, bearerToken(req), &Error{Kind: Classify(resp.StatusCode, string(raw)), Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return apiEnvelope{}, raw, bearerToken(req), &Error{Kind: Classify(resp.StatusCode, string(raw)), Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 	}
 	var env apiEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, bearerToken(req), err
+		return apiEnvelope{}, raw, bearerToken(req), err
 	}
 	if env.Code != 0 {
 		kind := Classify(resp.StatusCode, env.Msg)
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, bearerToken(req), &Error{Kind: kind, Status: resp.StatusCode, Msg: env.Msg}
+		return env, raw, bearerToken(req), &Error{Kind: kind, Status: resp.StatusCode, Msg: env.Msg}
 	}
-	return env.Data, bearerToken(req), nil
+	return env, raw, bearerToken(req), nil
 }
 
 func IsRefreshableError(err error) bool {
@@ -163,6 +171,10 @@ func (c *Client) authServiceHeaders(req *http.Request, a *auth.Auth) {
 
 func (c *Client) authServiceJSON(a *auth.Auth, method, path string, body any, extra ...func(*http.Request)) (json.RawMessage, error) {
 	return c.billingDo(a, method, path, body, c.authServiceHeaders, extra)
+}
+
+func (c *Client) authServiceJSONRaw(a *auth.Auth, method, path string, body any, extra ...func(*http.Request)) (apiEnvelope, []byte, error) {
+	return c.billingDoRaw(a, method, path, body, c.authServiceHeaders, extra)
 }
 
 func withBillingLanguage(a *auth.Auth) func(*http.Request) {
@@ -203,6 +215,24 @@ func (c *Client) billingMeterJSONWithHeaders(a *auth.Auth, paths []string, metho
 		}
 	}
 	return nil, lastErr
+}
+
+func (c *Client) billingMeterRawWithHeaders(a *auth.Auth, paths []string, method string, body any, call func(*auth.Auth, string, string, any, ...func(*http.Request)) (apiEnvelope, []byte, error), extra ...func(*http.Request)) (apiEnvelope, []byte, error) {
+	var lastEnv apiEnvelope
+	var lastRaw []byte
+	var lastErr error
+	for i, path := range paths {
+		env, raw, err := call(a, method, path, body, extra...)
+		if err == nil {
+			return env, raw, nil
+		}
+		lastEnv, lastRaw, lastErr = env, raw, err
+		var ue *Error
+		if !errors.As(err, &ue) || ue.Kind != ErrNotFound || i == len(paths)-1 {
+			return env, raw, err
+		}
+	}
+	return lastEnv, lastRaw, lastErr
 }
 
 // chatRequestEvent 客户端 chat_request_send 事件完整形状（与 probe_active.py chat_event 对齐）。

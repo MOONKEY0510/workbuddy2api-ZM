@@ -229,11 +229,28 @@ func BackfillRealmFor(a *Auth, realm string) (bool, error) {
 // IsGlobal 报告账号是否属于 global realm（= Realm() == "global"）。
 func (a *Auth) IsGlobal() bool { return a.Realm() == "global" }
 
-// isGlobalDomain 判定 domain 是否指向 www.workbuddy.ai 家族。
-// 同时接受裸域 workbuddy.ai 与任意子域（HasSuffix("www.workbuddy.ai") 或裸域本身）。
+// isGlobalDomain 判定 domain 是否指向国际版主机族（www.workbuddy.ai 或官方国际站 www.codebuddy.ai）。
+// 同时接受裸域与任意子域。
 func isGlobalDomain(d string) bool {
 	d = strings.ToLower(strings.TrimSpace(d))
-	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai")
+	return d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai") ||
+		d == "codebuddy.ai" || strings.HasSuffix(d, ".codebuddy.ai")
+}
+
+// GlobalBaseForDomain 按账号 domain 返回对应的国际站上游 base：
+//   - *.codebuddy.ai → https://www.codebuddy.ai
+//   - *.workbuddy.ai → https://www.workbuddy.ai
+//   - 其他/空        → ""（由调用方回落配置或默认国际站）
+func GlobalBaseForDomain(d string) string {
+	d = strings.ToLower(strings.TrimSpace(d))
+	switch {
+	case d == "codebuddy.ai" || strings.HasSuffix(d, ".codebuddy.ai"):
+		return "https://www.codebuddy.ai"
+	case d == "workbuddy.ai" || strings.HasSuffix(d, ".workbuddy.ai"):
+		return "https://www.workbuddy.ai"
+	default:
+		return ""
+	}
 }
 
 // NeedsRefresh 报告 token 是否将在 within 内过期（或已过期/无 expiry）。

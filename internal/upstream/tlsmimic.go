@@ -54,7 +54,7 @@ func dialTLSMimic(dial func(context.Context, string, string) (net.Conn, error), 
 				raw.Close()
 				return nil, err
 			}
-			return c, nil
+			return newHeadOrderConn(c), nil
 		}
 		msg, err := hex.DecodeString(wbHelloHex)
 		if err != nil {
@@ -79,6 +79,6 @@ func dialTLSMimic(dial func(context.Context, string, string) (net.Conn, error), 
 			raw.Close()
 			return nil, fmt.Errorf("WorkBuddy TLS handshake: %w", err)
 		}
-		return u, nil
+		return newHeadOrderConn(u), nil
 	}
 }

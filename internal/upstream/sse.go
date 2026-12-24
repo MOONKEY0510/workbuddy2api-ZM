@@ -563,6 +563,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string) 
 	validFrames := 0
 	sawDone := false       // 上游显式发过 data: [DONE]
 	sawFinalUsage := false // 上游给过带 completion/total 的 usage 帧（= 流式正常收尾信号）
+	errorSent := false     // 流内已透传过 error 帧（避免末尾再补重复的 upstream_truncated）
 readLoop:
 	for {
 		line, err := br.ReadString('\n')
@@ -578,14 +579,22 @@ readLoop:
 			if usageHasCompletionOrTotal(payload) {
 				sawFinalUsage = true
 			}
+			if strings.Contains(payload, `"error"`) {
+				var probe struct {
+					Error json.RawMessage `json:"error"`
+				}
+				if json.Unmarshal([]byte(payload), &probe) == nil && len(probe.Error) > 0 && string(probe.Error) != "null" {
+					errorSent = true
+				}
+			}
 			n, werr := writeFrame(payload)
 			validFrames += n
 			if werr != nil {
 				return werr
 			}
 		case trimmed != "":
-			// 注释/其他行：原样透传
-			if _, werr := io.WriteString(w, line); werr != nil {
+			// 注释/其他行：补齐空行分隔，避免与紧随其后的 data: 帧粘连
+			if _, werr := io.WriteString(w, trimmed+"\n\n"); werr != nil {
 				return werr
 			}
 			if fl != nil {
@@ -606,7 +615,7 @@ readLoop:
 	// 且 writeRaw 的 hintFn 闭包在空流路径下可能携带上一帧的上下文造成误配。
 	if validFrames == 0 {
 		_ = writeRaw(`{"error":{"message":"empty upstream stream","type":"upstream_error","code":"upstream_parse"}}`)
-	} else if !sawDone && !sawFinalUsage {
+	} else if !sawDone && !sawFinalUsage && !errorSent {
 		// 上游把流掐在半路（EOF 收尾，既没给 data: [DONE] 也没给带 completion/total
 		// 的 usage 帧）：不能静默补一个 [DONE] 就完事——客户端会把"流正常结束"
 		// 当成模型的完整回答，于是表现为「有输入、没有返回」（空回答且无任何报错，

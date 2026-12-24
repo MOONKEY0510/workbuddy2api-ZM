@@ -147,3 +147,98 @@ func TestModelRouteExplicitPrefixNotHijacked(t *testing.T) {
 		t.Fatal("hidden visibility mismatch")
 	}
 }
+
+// realmRouteTransport 记录每次上游请求的 (Authorization, model)：CN 账号返回
+// cnStatus + body，Global 账号返回 globalStatus（200 时回 sseOK）。
+func realmRouteTransport(requests *[][2]string, cnStatus, globalStatus int, body string) *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		var obj map[string]any
+		_ = json.Unmarshal(raw, &obj)
+		model, _ := obj["model"].(string)
+		authz := r.Header.Get("Authorization")
+		*requests = append(*requests, [2]string{authz, model})
+		status := globalStatus
+		if strings.Contains(authz, "cn-token") {
+			status = cnStatus
+		}
+		if status == http.StatusOK {
+			return &http.Response{
+				StatusCode: status,
+				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader(sseOK)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: status,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}, nil
+	})}
+}
+
+func testRealmRouteHandler(t *testing.T, transport *http.Client) *Handler {
+	t.Helper()
+	up := newFakeUpstream(t, func(string) (int, string, bool) { return 200, sseOK, true })
+	up.HTTP = transport
+	up.GlobalEnabled = true
+	cn := testRouteAuth("cn1", "cn-token")
+	global := testRouteAuth("g1", "global-token")
+	global.Domain = "www.workbuddy.ai"
+	return NewHandler(Config{
+		Pool: testPoolWith(cn, global), Upstream: up, GlobalEnabled: true,
+		Live: testRouting(t, modelroute.Config{Routes: []modelroute.Rule{{
+			Match:           "deepseek-v4.1-flash",
+			Targets:         []string{"cn:deepseek-v4.1-flash", "global:deepseek-v4.1-flash"},
+			OverrideCatalog: true,
+		}}}),
+	})
+}
+
+// CN 账号全部被模型级限流（429）时应切换到下一个候选 global；流式与非流式同样适用。
+func TestModelRouteFallsBackToGlobalOn429(t *testing.T) {
+	const rateBody = `{"code":6004,"msg":"deepseek-v4.1-flash rate limit"}`
+	for _, stream := range []bool{false, true} {
+		name := "non-stream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetTestModelCache(t)
+			var reqs [][2]string
+			h := testRealmRouteHandler(t, realmRouteTransport(&reqs, 429, 200, rateBody))
+			body := `{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`
+			if stream {
+				body = `{"model":"deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+			}
+			if len(reqs) != 2 {
+				t.Fatalf("requests=%v want 2 (cn then global)", reqs)
+			}
+			if !strings.Contains(reqs[0][0], "cn-token") || !strings.Contains(reqs[1][0], "global-token") {
+				t.Fatalf("requests=%v want cn then global", reqs)
+			}
+		})
+	}
+}
+
+// 所有候选都被限流时返回整体 429。
+func TestModelRouteAllCandidatesRateLimitedReturns429(t *testing.T) {
+	resetTestModelCache(t)
+	const rateBody = `{"code":6004,"msg":"deepseek-v4.1-flash rate limit"}`
+	var reqs [][2]string
+	h := testRealmRouteHandler(t, realmRouteTransport(&reqs, 429, 429, rateBody))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("code=%d body=%s want 429", rec.Code, rec.Body)
+	}
+	if len(reqs) != 2 {
+		t.Fatalf("requests=%v want 2 (cn then global)", reqs)
+	}
+}

@@ -633,7 +633,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(keyCtx)
 	if len(targets) > 1 {
-		h.dispatchRoutedCandidates(w, r, body, peek.Stream, targets)
+		h.dispatchRoutedCandidates(w, r, body, targets)
 		return
 	}
 	r = r.WithContext(withRoutedTargets(r.Context(), targets))
@@ -1145,7 +1145,22 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if peek.Stream {
 			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
-			stats := newChatStatsReaderSince(rc, st.start)
+			cont := newContinueReader(r.Context(), rc, func(cctx context.Context, nextBody []byte) (io.ReadCloser, error) {
+				contMeta := chatMeta
+				contMeta.MessageID = ""
+				nrc, nstatus, _, nerr := h.cfg.Upstream.ChatStreamContext(cctx, acct, nextBody, clientIP, contMeta)
+				if nerr != nil {
+					return nil, nerr
+				}
+				if nstatus >= 400 || nrc == nil {
+					if nrc != nil {
+						nrc.Close()
+					}
+					return nil, fmt.Errorf("continuation upstream status %d", nstatus)
+				}
+				return nrc, nil
+			}, body)
+			stats := newChatStatsReaderSince(cont, st.start)
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
@@ -1230,7 +1245,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if h.harness != nil {
 				h.harness.Commit(chatMeta.ConversationRequestID, chatMeta.MessageID)
 			}
-			rc.Close()
+			cont.Close()
 			return
 		}
 		resp, err := upstream.Aggregate(rc)

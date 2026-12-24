@@ -30,6 +30,7 @@ import (
 
 const (
 	upstreamBaseCN             = "https://www.workbuddy.cn"
+	upstreamBaseIntl           = "https://www.codebuddy.ai"
 	upstreamBaseGlobal         = "https://www.workbuddy.ai"
 	defaultClientVersionCN     = "5.13.1"
 	defaultClientVersionGlobal = "5.12.4"
@@ -37,21 +38,38 @@ const (
 	defaultCliVersionGlobal    = "2.181.0"
 )
 
-// loginEndpoints 按 realm 返回设备授权三端点（auth/state、token、account）+ Origin。
-// realm=="global" → 国际版（workbuddy.ai 同域）；cn/非法/缺省 → CN（零回归）。
-func loginEndpoints(realm string) (state, token, account, origin string) {
-	if realm == "global" {
+// loginEndpointsForSite 按登录站点返回设备授权三端点（auth/state、token、account）、Origin 与归属 realm。
+//   - "intl"                → 官方国际站（www.codebuddy.ai，realm=global）
+//   - "workbuddy" / "global"→ 桌面端国际版（www.workbuddy.ai，realm=global）
+//   - "cn" / 其他           → 国内版（www.workbuddy.cn，realm=cn，零回归）
+func loginEndpointsForSite(site string) (state, token, account, origin, realm string) {
+	switch strings.ToLower(strings.TrimSpace(site)) {
+	case "intl":
+		base := upstreamBaseIntl
+		return base + "/v2/plugin/auth/state?platform=workbuddy-ai",
+			base + "/v2/plugin/auth/token?state=",
+			base + "/v2/plugin/account",
+			base, "global"
+	case "workbuddy", "global":
 		base := upstreamBaseGlobal
 		return base + "/v2/plugin/auth/state?platform=workbuddy-ai",
 			base + "/v2/plugin/auth/token?state=",
 			base + "/v2/plugin/account",
-			base
+			base, "global"
+	default:
+		base := upstreamBaseCN
+		return base + "/v2/plugin/auth/state?platform=workbuddy",
+			base + "/v2/plugin/auth/token?state=",
+			base + "/v2/plugin/account",
+			base, "cn"
 	}
-	base := upstreamBaseCN
-	return base + "/v2/plugin/auth/state?platform=workbuddy",
-		base + "/v2/plugin/auth/token?state=",
-		base + "/v2/plugin/account",
-		base
+}
+
+// loginEndpoints 按 realm 返回设备授权三端点（auth/state、token、account）+ Origin。
+// realm=="global" → 国际版（workbuddy.ai 同域）；cn/非法/缺省 → CN（零回归）。
+func loginEndpoints(realm string) (state, token, account, origin string) {
+	state, token, account, origin, _ = loginEndpointsForSite(realm)
+	return
 }
 
 // loginHTTP 设备授权专用 client：短超时、无 cookie（每请求携带 state，无会话态）。
@@ -203,23 +221,33 @@ func loginRequestWithTrace(method, rawURL, realm string, trace [32]byte) (*http.
 }
 
 // loginStart 发起设备授权：POST auth/state 拿授权 URL。
-// body 可带 {"realm":"global"}（缺省 cn）；state 会话记 realm，poll 同 realm 落盘。
+// body 可带 {"site":"cn"|"intl"|"workbuddy"} 或旧形态 {"realm":"global"}（缺省 cn）。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
-	realm := "cn"
+	site := "cn"
 	if r.Body != nil {
 		var reqBody struct {
+			Site  string `json:"site"`
 			Realm string `json:"realm"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&reqBody); err == nil {
-			if reqBody.Realm == "global" {
-				realm = "global"
+			switch strings.ToLower(strings.TrimSpace(reqBody.Site)) {
+			case "intl":
+				site = "intl"
+			case "workbuddy", "global":
+				site = "workbuddy"
+			case "cn":
+				site = "cn"
+			default:
+				if strings.ToLower(strings.TrimSpace(reqBody.Realm)) == "global" {
+					site = "workbuddy"
+				}
 			}
 		}
 	}
 	var trace [32]byte
 	_, _ = rand.Read(trace[:])
 	deviceID := deviceUUID(trace[:])
-	epState, _, _, origin := loginEndpoints(realm)
+	epState, _, _, origin, realm := loginEndpointsForSite(site)
 	var data json.RawMessage
 	status := 0
 	// auth/state carries the stable device identity added in desktop 5.13.1.
@@ -284,10 +312,10 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			delete(p.logins, s)
 		}
 	}
-	p.logins[st.State] = loginSession{created: time.Now(), realm: realm, trace: trace, deviceID: deviceID}
+	p.logins[st.State] = loginSession{created: time.Now(), site: site, realm: realm, trace: trace, deviceID: deviceID}
 	p.loginMu.Unlock()
-	log.Printf("panel: 发起 OAuth 添加账号 realm=%s（state=%s...）", realm, st.State[:min(8, len(st.State))])
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "realm": realm})
+	log.Printf("panel: 发起 OAuth 添加账号 site=%s realm=%s（state=%s...）", site, realm, st.State[:min(8, len(st.State))])
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "url": st.AuthURL, "state": st.State, "site": site, "realm": realm})
 }
 
 // loginPoll 轮询登录态。未完成 → {done:false}；完成 → 建凭证、落盘、热加载、签到。
@@ -304,7 +332,11 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "unknown or expired state（请重新发起添加账号）")
 		return
 	}
-	_, epToken, epAcct, origin := loginEndpoints(sess.realm)
+	sessSite := sess.site
+	if sessSite == "" {
+		sessSite = sess.realm
+	}
+	_, epToken, epAcct, origin, _ := loginEndpointsForSite(sessSite)
 
 	// auth/token 是权威登录状态端点：pending 时业务 code 非 0（"login ing"）。
 	tokRaw, _, err := doJSONRealmTrace(http.MethodGet, epToken+state, "", nil, origin, sess.realm, sess.trace)
@@ -359,11 +391,15 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "mkdir auth dir: "+err.Error())
 		return
 	}
+	domain := tok.Domain
+	if domain == "" && sess.realm == "global" {
+		domain = strings.TrimPrefix(origin, "https://")
+	}
 	a := &auth.Auth{
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix(),
-		Domain:       tok.Domain,
+		Domain:       domain,
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
@@ -403,8 +439,8 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
 
 	// 顺带签到 + 余额刷新（幂等；失败不影响登录结果，只体现在返回字段里）。
-	// realm 分支：CN 走 DailyCheckin；global 无 CN 签到体系，改为注册激活 + trial 领取
-	// （D4 门控同 scheduler：CN 任务端点对 global 不发起任何调用）。
+	// realm 分支：global 先做注册激活 + trial 领取；CN 与 global 之后均尝试 DailyCheckin
+	// （DailyCheckin 会先查活动状态，global 未开启或查询失败时不盲发写请求）。
 	checkinMsg := ""
 	remain := int64(-1)
 	total := int64(0)
@@ -424,9 +460,11 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		} else if claimed {
 			log.Printf("panel: global trial uid=%s 已领", acct.UID)
 		}
-	} else {
-		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			checkinMsg = err.Error()
+	}
+	if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+		checkinMsg = joinMsg(checkinMsg, err.Error())
+		if sess.realm == "global" {
+			log.Printf("panel: global checkin uid=%s: %v", acct.UID, err)
 		}
 	}
 	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {

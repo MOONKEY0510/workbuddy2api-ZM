@@ -776,6 +776,9 @@ type Client struct {
 	// false 时即便用户 auth 写了 realm=global 也**不**路由到 global base——
 	// chatBase/billingBase 返回 CN base，路径也走 CN（双保险，与 auth.Realm() 的开关闸呼应）。
 	GlobalEnabled bool
+
+	// connPools 按账号凭据隔离的出站连接池（New() 自动初始化；单测裸构造为 nil 时退化为共享池）。
+	connPools *credPools
 }
 
 // New 生产默认值。Transport 由 newTransport() 集中构造（连接层加固：真正禁 h2 /
@@ -786,6 +789,7 @@ func New() *Client {
 	return &Client{
 		HTTP:                 &http.Client{Timeout: 120 * time.Second, Transport: tr},
 		ChatHTTP:             &http.Client{Timeout: 0, Transport: tr}, // 无总时长；首字节由 ResponseHeaderTimeout 管
+		connPools:            newCredPools(tr),
 		SanitizeFingerprints: true,
 		CacheRetention:       "long",
 		HarnessTracker:       session.NewHarnessTracker(),
@@ -809,18 +813,29 @@ func (c *Client) chatHTTP() *http.Client {
 // defaultGlobalBase 缺省 global base（D5：config 未覆盖时默认 workbuddy.ai）。
 const defaultGlobalBase = "https://www.workbuddy.ai"
 
-// globalChatBase 生效的 global chat base：Client.ChatBaseGlobal 非空取之，否则默认。
-func (c *Client) globalChatBase() string {
+// globalChatBase 生效的 global chat base，优先级：
+// Client.ChatBaseGlobal（显式配置）> auth.GlobalBaseForDomain(a.DomainValue())（按账号签发域）> defaultGlobalBase。
+func (c *Client) globalChatBase(a *auth.Auth) string {
 	if c.ChatBaseGlobal != "" {
 		return c.ChatBaseGlobal
+	}
+	if a != nil {
+		if b := auth.GlobalBaseForDomain(a.DomainValue()); b != "" {
+			return b
+		}
 	}
 	return defaultGlobalBase
 }
 
-// globalBillingBase 生效的 global billing base：Client.BillingBaseGlobal 非空取之，否则默认。
-func (c *Client) globalBillingBase() string {
+// globalBillingBase 生效的 global billing base（优先级同 globalChatBase）。
+func (c *Client) globalBillingBase(a *auth.Auth) string {
 	if c.BillingBaseGlobal != "" {
 		return c.BillingBaseGlobal
+	}
+	if a != nil {
+		if b := auth.GlobalBaseForDomain(a.DomainValue()); b != "" {
+			return b
+		}
 	}
 	return defaultGlobalBase
 }
@@ -846,17 +861,18 @@ func (c *Client) chatPaths(a *auth.Auth) []string {
 // billing 域端点路径（billingBase + path）。balance/checkin 与 report（report.go）同域，
 // 统一走 billingJSON 发请求。
 const (
-	billingMeterPath   = "/billing/meter/get-user-resource"    // global 首选（国际版无 /v2 前缀）
-	dailyCheckinPath   = "/billing/meter/daily-checkin"        // global 首选
-	billingMeterPathV2 = "/v2/billing/meter/get-user-resource" // CN 现状 / global fallback
-	dailyCheckinPathV2 = "/v2/billing/meter/daily-checkin"
-	checkinStatusPath  = "/v2/billing/meter/checkin-activity-status"
+	billingMeterPath      = "/billing/meter/get-user-resource"       // global 首选（国际版无 /v2 前缀）
+	dailyCheckinPath      = "/billing/meter/daily-checkin"           // global 首选
+	checkinActivityPath   = "/billing/meter/checkin-activity-status" // global 首选
+	billingMeterPathV2    = "/v2/billing/meter/get-user-resource"    // CN 现状 / global fallback
+	dailyCheckinPathV2    = "/v2/billing/meter/daily-checkin"
+	checkinActivityPathV2 = "/v2/billing/meter/checkin-activity-status"
 )
 
 // billingMeterPaths 按 realm 返回 billing/meter 域路径候选序列：
 // global → [无 /v2, 有 /v2]（404 时 fallback）；cn → [有 /v2]（现状逐字，零回归）。
-// 仅作用于 get-user-resource / daily-checkin（/billing/meter/* 族）；report /v2/report 不参与，
-// 其他 billing 端点（growth 等）路径不含 /billing/meter 前缀，走原常量不受影响。
+// 仅作用于 get-user-resource / daily-checkin / checkin-activity-status（/billing/meter/* 族）；
+// report /v2/report 不参与，其他 billing 端点（growth 等）路径不含 /billing/meter 前缀，走原常量不受影响。
 func (c *Client) billingMeterPaths(a *auth.Auth) []string {
 	if c.globalOn(a) {
 		return []string{billingMeterPath, billingMeterPathV2}
@@ -872,9 +888,17 @@ func (c *Client) checkinMeterPaths(a *auth.Auth) []string {
 	return []string{dailyCheckinPathV2}
 }
 
+// checkinActivityPaths 同上，针对 checkin-activity-status。
+func (c *Client) checkinActivityPaths(a *auth.Auth) []string {
+	if c.globalOn(a) {
+		return []string{checkinActivityPath, checkinActivityPathV2}
+	}
+	return []string{checkinActivityPathV2}
+}
+
 func (c *Client) chatBase(a *auth.Auth) string {
 	if c.globalOn(a) {
-		return c.globalChatBase()
+		return c.globalChatBase(a)
 	}
 	return c.ChatBaseCN
 }
@@ -956,15 +980,18 @@ func realmKey(realm string) string {
 
 func (c *Client) billingBase(a *auth.Auth) string {
 	if c.globalOn(a) {
-		return c.globalBillingBase()
+		return c.globalBillingBase(a)
 	}
 	return c.BillingBaseCN
 }
 
 // webBase 返回官网域（任务领奖类接口；未注入时回落默认）。
-// realm 感知：global 账号切国际站 workbuddy.ai，CN 用 workbuddy.cn。
+// realm 感知：global 账号按签发域走 codebuddy.ai / workbuddy.ai，CN 用 workbuddy.cn。
 func (c *Client) webBase(a *auth.Auth) string {
 	if c.globalOn(a) {
+		if b := auth.GlobalBaseForDomain(a.DomainValue()); b != "" {
+			return b
+		}
 		return defaultGlobalBase
 	}
 	if c.WebBaseCN != "" {
@@ -973,11 +1000,29 @@ func (c *Client) webBase(a *auth.Auth) string {
 	return "https://www.workbuddy.cn"
 }
 
+func usesHTTPTransport(hc *http.Client) bool {
+	if hc == nil || hc.Transport == nil {
+		return true
+	}
+	_, ok := hc.Transport.(*http.Transport)
+	return ok
+}
+
+func (c *Client) do(hc *http.Client, req *http.Request, a *auth.Auth) (*http.Response, error) {
+	if c != nil {
+		hc = c.clientFor(hc, a, req)
+	}
+	if usesHTTPTransport(hc) {
+		req = normalizeHeaderSpelling(req)
+	}
+	return doDecoded(hc, req)
+}
+
 // doJSON 发请求并解信封；HTTP 非 2xx 或业务 code != 0 时返回带 body 片段的 *Error。
 // body 读失败（连接中断/空闲掐流/截断）返回普通错误（非 *Error）——半截 body 不进
 // Classify，不参与账号惩罚（传输层故障不该喂熔断误罚号）。
 func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
-	resp, err := doDecoded(c.HTTP, req)
+	resp, err := c.do(c.HTTP, req, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -1095,11 +1140,15 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		usedToken := bearerToken(req)
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
-		resp, err := doDecoded(c.chatHTTP(), req)
+		resp, err := c.do(c.chatHTTP(), req, a)
 		if err != nil {
 			cancel()
 			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-			roundTripCloseIdle(c.chatHTTP().Transport)
+			if c.connPools != nil {
+				c.CloseIdleFor(a)
+			} else {
+				roundTripCloseIdle(c.chatHTTP().Transport)
+			}
 			return nil, 0, nil, err
 		}
 		if resp.StatusCode >= 400 {
@@ -2024,43 +2073,54 @@ func packageRemainUsed(a respAccount) (remain, used, size int64) {
 	return remain, used, size
 }
 
-// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg 区分。
-func (c *Client) DailyCheckin(a *auth.Auth) error {
-	// Match the desktop daemon: check whether check-in is enabled and already
-	// completed before issuing the mutation. A status lookup failure must not
-	// suppress a normal check-in attempt.
-	if data, err := c.authServiceJSON(a, http.MethodPost, checkinStatusPath, map[string]any{}, c.withDeviceToken(a)); err == nil {
-		var status struct {
-			Active         bool `json:"active"`
-			TodayCheckedIn bool `json:"today_checked_in"`
-		}
-		if json.Unmarshal(data, &status) == nil {
-			if !status.Active {
-				return &Error{Kind: ErrClient, Status: http.StatusOK, Msg: "签到活动未开启"}
-			}
-			if status.TodayCheckedIn {
-				return &Error{Kind: ErrClient, Status: http.StatusOK, Msg: "今天已签到（签到状态）"}
-			}
-		}
+// CheckinActivity 签到活动状态（POST /billing/meter/checkin-activity-status）。
+type CheckinActivity struct {
+	Active          bool   `json:"active"`            // 活动是否生效（false = 已结束/未开始）
+	TodayCheckedIn  bool   `json:"today_checked_in"`  // 今天是否已签到（权威口径）
+	StreakDays      int64  `json:"streak_days"`       // 当前连续签到天数
+	DailyCredit     int64  `json:"daily_credit"`      // 每日签到积分
+	TodayCredit     int64  `json:"today_credit"`      // 今天已到账积分
+	WeekCheckinDays int64  `json:"week_checkin_days"` // 本周已签天数
+	TotalCredits    int64  `json:"total_credits"`     // 活动累计积分
+	EndTime         string `json:"end_time"`          // 活动截止（"2006-01-02 15:04:05"，无时区）
+}
+
+// GetCheckinActivityStatus 查询签到活动状态（只读）。
+// global 先无 /v2 前缀、404 再回落带 /v2；cn 单路径带 /v2。
+func (c *Client) GetCheckinActivityStatus(a *auth.Auth) (CheckinActivity, error) {
+	data, err := c.billingMeterJSONWithHeaders(a, c.checkinActivityPaths(a), http.MethodPost, map[string]any{}, c.authServiceJSON, c.withDeviceToken(a))
+	if err != nil {
+		return CheckinActivity{}, err
 	}
+	var st CheckinActivity
+	if err := json.Unmarshal(data, &st); err != nil {
+		return CheckinActivity{}, err
+	}
+	return st, nil
+}
+
+// ClaimDailyCheckin 仅发起每日签到写请求（不做前置状态查询）。
+// 供已通过 GetCheckinActivityStatus 确认 active && !today_checked_in 的调用方复用，
+// 避免同一账号重复查询活动状态。
+func (c *Client) ClaimDailyCheckin(a *auth.Auth) error {
 	_, err := c.billingMeterJSONWithHeaders(a, c.checkinMeterPaths(a), http.MethodPost, map[string]any{}, c.authServiceJSON, c.withDeviceToken(a))
 	return err
 }
 
+// DailyCheckin 执行每日签到。已签到（业务 code 非 0）也返回错误，调用方按 msg / IsAlreadyCheckin 区分。
+func (c *Client) DailyCheckin(a *auth.Auth) error {
+	_, err := c.CheckinReceipt(a)
+	return err
+}
+
 // IsAlreadyCheckin 报告 err 是否表示"今天已签到"（上游幂等拒绝重复签到）。
-// 只认带分类的 *Error（业务 code 或 HTTP 错误）：网络层/解析层错误不得当作幂等成功，
-// 否则停机补签遇到抖动会误记为 already，账号当天实际未签到却被判定正常。
+// 只认带分类的 *Error（业务 code 或 HTTP 错误），且失败硬词优先于「已签到」。
 func IsAlreadyCheckin(err error) bool {
 	var ue *Error
 	if !errors.As(err, &ue) {
 		return false
 	}
-	for _, m := range alreadyCheckinMarkers {
-		if strings.Contains(ue.Msg, m) || strings.Contains(strings.ToLower(ue.Msg), strings.ToLower(m)) {
-			return true
-		}
-	}
-	return false
+	return isAlreadyCheckinMsg(ue.Msg)
 }
 
 func truncate(s string, n int) string {

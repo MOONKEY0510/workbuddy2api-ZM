@@ -735,7 +735,21 @@ $('accBody').addEventListener('click', async ev => {
   try {
     if (a === 'checkin') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/checkin', { method: 'POST' });
-      toast('签到完成' + (r.credits != null ? '，积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + (r.checkin_message ? '（' + r.checkin_message + '）' : ''), 'ok');
+      const credSuffix = r.credits != null ? '，积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '';
+      const st = r.checkin_state || '';
+      if (st === 'checked') {
+        toast('签到成功' + (r.checkin_credit != null ? '（+' + r.checkin_credit + ' 积分）' : '') + credSuffix, 'ok');
+      } else if (st === 'already') {
+        toast('今日已签到' + credSuffix, 'ok');
+      } else if (st === 'pending') {
+        toast('签到处理中，请稍后重试' + credSuffix, 'ok');
+      } else if (st === 'skipped') {
+        toast((r.checkin_message || '已跳过签到') + credSuffix, 'ok');
+      } else if (st === 'failed') {
+        toast('签到失败：' + (r.checkin_message || '未知错误') + credSuffix, 'err');
+      } else {
+        toast('签到完成' + credSuffix + (r.checkin_message ? '（' + r.checkin_message + '）' : ''), 'ok');
+      }
     } else if (a === 'balance') {
       const r = await api('accounts/' + encodeURIComponent(u) + '/balance', { method: 'POST' });
       toast('余额已更新：' + r.credits + (r.credits_total > 0 ? ' / ' + r.credits_total : ''), 'ok');
@@ -1327,10 +1341,11 @@ document.querySelectorAll('#addTabs .tab').forEach(b => {
   b.onclick = () => switchAddTab(b.dataset.tab);
 });
 function startAddLogin() {
-  const realm = (document.querySelector('input[name="addRealm"]:checked') || {}).value || 'cn';
+  const site = (document.querySelector('input[name="addRealm"]:checked') || {}).value || 'cn';
+  const realm = site === 'cn' ? 'cn' : 'global';
   $('btnStartLogin').disabled = true;
   $('addLoad').hidden = false; $('addErr').hidden = true;
-  api('login/start', { method: 'POST', body: JSON.stringify({ realm }) }).then(r => {
+  api('login/start', { method: 'POST', body: JSON.stringify({ site, realm }) }).then(r => {
     loginState = r.state;
     $('addUrl').textContent = r.url;
     $('addPick').hidden = true; // 选域锁定（会话已按该域发起）

@@ -103,7 +103,7 @@ func (c *Client) Search(ctx context.Context, a *auth.Auth, q SearchQuery, meta C
 		meta.ConversationID = session.NewUUIDv7()
 	}
 	c.searchHeaders(req, a, meta)
-	resp, err := doDecoded(c.HTTP, req)
+	resp, err := c.do(c.HTTP, req, nil)
 	if err != nil {
 		return nil, fmt.Errorf("search: %w", err)
 	}

@@ -41,3 +41,13 @@ func TestLoginEndpoints(t *testing.T) {
 		})
 	}
 }
+
+func TestLoginEndpointsForSiteIntl(t *testing.T) {
+	st, tok, acct, origin, realm := loginEndpointsForSite("intl")
+	if st != "https://www.codebuddy.ai/v2/plugin/auth/state?platform=workbuddy-ai" ||
+		tok != "https://www.codebuddy.ai/v2/plugin/auth/token?state=" ||
+		acct != "https://www.codebuddy.ai/v2/plugin/account" ||
+		origin != "https://www.codebuddy.ai" || realm != "global" {
+		t.Fatalf("intl endpoints mismatch: %q %q %q %q %q", st, tok, acct, origin, realm)
+	}
+}

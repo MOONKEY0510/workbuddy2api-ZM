@@ -38,17 +38,14 @@ type GlobalCountry struct {
 	Code   string `json:"Code"` // 数字码（countryCode）
 }
 
-// globalRegisterBase 注册激活端点的 base（注册链路在 www.workbuddy.ai，与 globalBillingBase 同域）。
+// globalRegisterBase 注册激活端点的 base（按账号签发域走 codebuddy.ai / workbuddy.ai，与 globalBillingBase 同域）。
 // 独立成方法便于测试替换。
-func (c *Client) globalRegisterBase() string {
-	if c.BillingBaseGlobal != "" {
-		return c.BillingBaseGlobal
-	}
-	return defaultGlobalBase
+func (c *Client) globalRegisterBase(a *auth.Auth) string {
+	return c.globalBillingBase(a)
 }
 
 // globalRegisterReq 注册链路通用请求构造：web 指纹 UA + Origin/Referer 同域 + Bearer。
-func (c *Client) globalRegisterReq(method, url, token string, body any) (*http.Request, error) {
+func (c *Client) globalRegisterReq(a *auth.Auth, method, url, token string, body any) (*http.Request, error) {
 	var rdr io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -61,7 +58,7 @@ func (c *Client) globalRegisterReq(method, url, token string, body any) (*http.R
 	if err != nil {
 		return nil, err
 	}
-	base := c.globalRegisterBase()
+	base := c.globalRegisterBase(a)
 	req.Header.Set("User-Agent", globalWebUA)
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
@@ -82,7 +79,7 @@ func (c *Client) globalRegisterReq(method, url, token string, body any) (*http.R
 
 // globalRegisterJSON 发注册链路请求并解外层信封（code/msg）。
 func (c *Client) globalRegisterJSON(req *http.Request) (code int, msg string, raw json.RawMessage, err error) {
-	resp, err := doDecoded(c.HTTP, req)
+	resp, err := c.do(c.HTTP, req, nil)
 	if err != nil {
 		return 0, "", nil, err
 	}
@@ -105,7 +102,7 @@ func (c *Client) GlobalFetchCountries(a *auth.Auth, intlOnly bool) ([]GlobalCoun
 	if a == nil || a.Realm() != "global" {
 		return nil, fmt.Errorf("fetch countries: only global accounts")
 	}
-	req, err := c.globalRegisterReq(http.MethodPost, c.globalRegisterBase()+"/billing/area/get-country-code", a.AccessTokenValue(), map[string]any{"filterForbidden": 1})
+	req, err := c.globalRegisterReq(a, http.MethodPost, c.globalRegisterBase(a)+"/billing/area/get-country-code", a.AccessTokenValue(), map[string]any{"filterForbidden": 1})
 	if err != nil {
 		return nil, err
 	}
@@ -156,8 +153,8 @@ func (c *Client) GlobalRegisterStatus(a *auth.Auth) (activated bool, needsRegion
 	if a == nil || a.Realm() != "global" {
 		return false, false, "", fmt.Errorf("register status: only global accounts")
 	}
-	req, err := c.globalRegisterReq(http.MethodGet,
-		c.globalRegisterBase()+"/auth/realms/copilot/overseas/user/register?userId="+a.UID,
+	req, err := c.globalRegisterReq(a, http.MethodGet,
+		c.globalRegisterBase(a)+"/auth/realms/copilot/overseas/user/register?userId="+a.UID,
 		a.AccessTokenValue(), nil)
 	if err != nil {
 		return false, false, "", err
@@ -187,7 +184,7 @@ func (c *Client) GlobalSubmitRegion(a *auth.Auth, country GlobalCountry) error {
 		"countryFullName": []string{country.EnName},
 		"countryName":     []string{country.IOS2},
 	}
-	req, err := c.globalRegisterReq(http.MethodPost, c.globalRegisterBase()+"/console/login/account",
+	req, err := c.globalRegisterReq(a, http.MethodPost, c.globalRegisterBase(a)+"/console/login/account",
 		a.AccessTokenValue(), map[string]any{"attributes": attrs})
 	if err != nil {
 		return err

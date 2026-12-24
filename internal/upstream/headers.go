@@ -30,9 +30,12 @@ const (
 )
 
 // originRefererFor 按账号 realm 返回 Origin/Referer 基础域：
-// global → https://www.workbuddy.ai；cn（含全局开关未开）→ https://www.codebuddy.cn。
+// global 按签发域走 codebuddy.ai / workbuddy.ai；cn（含全局开关未开）→ https://www.codebuddy.cn。
 func originRefererFor(a *auth.Auth) string {
 	if a != nil && a.IsGlobal() {
+		if b := auth.GlobalBaseForDomain(a.DomainValue()); b != "" {
+			return b
+		}
 		return originRefererGlobal
 	}
 	return originRefererCN
@@ -403,6 +406,10 @@ const (
 
 func chatDomain(a *auth.Auth) string {
 	if a != nil && a.IsGlobal() {
+		d := strings.ToLower(strings.TrimSpace(a.DomainValue()))
+		if d == "codebuddy.ai" || strings.HasSuffix(d, ".codebuddy.ai") {
+			return "www.codebuddy.ai"
+		}
 		return "www.workbuddy.ai"
 	}
 	if a != nil {
@@ -565,7 +572,7 @@ func (c *Client) RefreshHeaders(req *http.Request, a *auth.Auth) {
 	// X-Auth-Refresh-Source 对齐官方客户端 refresh 渠道标识 "plugin"（D3）。
 	req.Header.Set("X-Auth-Refresh-Source", "plugin")
 	if a != nil && a.IsGlobal() {
-		req.Header.Set("X-Domain", "www.workbuddy.ai")
+		req.Header.Set("X-Domain", chatDomain(a))
 	} else if req.Header.Get("X-Domain") == "" {
 		req.Header.Set("X-Domain", "www.workbuddy.cn")
 	}

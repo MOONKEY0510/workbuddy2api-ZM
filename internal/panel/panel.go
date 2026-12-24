@@ -130,9 +130,10 @@ func (p *Panel) unlockAccount(uid string) {
 // 防止"开了添加账号弹窗就走开"的会话永久滞留。
 const loginTTL = 15 * time.Minute
 
-// loginSession 进行中的 OAuth 会话：创建时刻 + realm（cn/global，用于落盘与端点切换）。
+// loginSession 进行中的 OAuth 会话：创建时刻 + site/realm（cn / intl / workbuddy，用于落盘与端点切换）。
 type loginSession struct {
 	created  time.Time
+	site     string // "cn" / "intl" / "workbuddy"
 	realm    string // "cn" / "global"，缺省 cn
 	trace    [32]byte
 	deviceID string
@@ -451,7 +452,7 @@ func (p *Panel) accountDisable(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// accountCheckin 单号签到：DailyCheckin + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
+// accountCheckin 单号签到：CheckinReceipt 四态分类 + 余额查询解冻（已签到等业务错误不阻塞余额刷新），
 // 与 scheduler.RunCheckinNow 的单号语义一致。
 func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
@@ -461,10 +462,35 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	checkinMsg := ""
-	if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-		checkinMsg = err.Error() // "今天已签到"等业务错误照常查余额
+	checkinState := ""
+	checkinDone := false
+	checkinCredit, checkinCreditKnown := 0, false
+	if a.IsEnterprise() {
+		checkinState = "skipped"
+		checkinMsg = "企业账号无签到体系（已跳过签到，仅刷新额度）"
+	} else {
+		receipt, err := p.cfg.Upstream.CheckinReceipt(a)
+		checkinState = string(receipt.State)
+		checkinMsg = receipt.Msg
+		if err != nil && checkinMsg == "" {
+			checkinMsg = err.Error()
+		}
+		if receipt.State == upstream.CheckinChecked || receipt.State == upstream.CheckinAlready {
+			checkinDone = true
+		}
+		if receipt.State == upstream.CheckinChecked && receipt.CreditKnown {
+			checkinCredit, checkinCreditKnown = receipt.Credit, true
+		}
 	}
-	resp := map[string]any{"ok": true}
+	resp := map[string]any{
+		"ok":            true,
+		"realm":         a.Realm(),
+		"checkin_done":  checkinDone,
+		"checkin_state": checkinState,
+	}
+	if checkinCreditKnown {
+		resp["checkin_credit"] = checkinCredit
+	}
 	if checkinMsg != "" {
 		resp["checkin_message"] = checkinMsg
 	}
@@ -477,7 +503,7 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	p.cfg.Pool.ReenableIfCredits(uid, remain, total)
 	resp["credits"] = remain
 	resp["credits_total"] = total
-	log.Printf("panel: checkin uid=%s msg=%q credits=%d/%d", uid, checkinMsg, remain, total)
+	log.Printf("panel: checkin uid=%s realm=%s state=%s msg=%q credits=%d/%d", uid, a.Realm(), checkinState, checkinMsg, remain, total)
 	writeJSON(w, http.StatusOK, resp)
 }
 

@@ -149,10 +149,9 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			} else if claimed {
 				log.Printf("panel: import global trial uid=%s 已领", uid)
 			}
-		} else {
-			if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-				log.Printf("panel: import checkin uid=%s: %v", uid, err)
-			}
+		}
+		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+			log.Printf("panel: import checkin uid=%s realm=%s: %v", uid, realm, err)
 		}
 		if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {
 			p.cfg.Pool.ReenableIfCredits(uid, rm, tt)

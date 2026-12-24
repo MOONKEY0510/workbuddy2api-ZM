@@ -361,13 +361,13 @@ func (s *Scheduler) RunCheckinNow() {
 		if a == nil || a.RefreshTokenValue() == "" {
 			continue
 		}
-		// D4 门控：realm=global 账号无签到体系，直接跳过（不发起任何上游调用，避免风控）。
-		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级为 cn、
-		// 按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global），与引用处一致。
+		// 国际版（global）走「先查活动状态，仅 active 且当日未签才 claim」：
+		// 状态查询失败不盲发写请求（见 checkin_global.go）。
+		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号降级为 cn。
+		// 签到后仍照常查余额解冻；末尾 RunStreakBonusNow 仍对 global 门控跳过（CN 专属）。
 		if a.IsGlobal() {
-			continue
-		}
-		if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+			s.checkinGlobal(a)
+		} else if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
 			// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 			if upstream.IsAlreadyCheckin(err) {
 				log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
@@ -413,8 +413,8 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 		if a == nil || a.AccessTokenValue() == "" {
 			continue
 		}
-		if a.IsGlobal() {
-			continue // D4 门控：global 无任务中心/活跃体系，不发起任何上游调用
+		if a.IsEnterprise() {
+			continue // 企业号对 growth/活跃上报零收益，跳过
 		}
 		if !first {
 			if !sleepCtx(ctx, activityAccountDelay) {
@@ -427,7 +427,9 @@ func (s *Scheduler) runActivity(ctx context.Context) {
 			log.Printf("activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
 			continue
 		}
-		s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
+		if !a.IsGlobal() {
+			s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检（CN 专属成长接口）
+		}
 	}
 }
 
